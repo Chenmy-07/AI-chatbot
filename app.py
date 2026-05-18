@@ -3,7 +3,19 @@ from typing import Any
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, jsonify, render_template, request, session
+from flask import Flask, jsonify, render_template, request
+
+from database import (
+    add_message,
+    create_conversation,
+    delete_conversation,
+    ensure_system_message,
+    get_conversation,
+    get_messages,
+    init_db,
+    list_conversations,
+    update_title,
+)
 
 load_dotenv()
 
@@ -19,11 +31,7 @@ SYSTEM_PROMPT = (
     "若涉及代码，请给出可运行的示例并简要说明。"
 )
 
-
-def get_messages() -> list[dict[str, str]]:
-    if "messages" not in session:
-        session["messages"] = [{"role": "system", "content": SYSTEM_PROMPT}]
-    return session["messages"]
+init_db()
 
 
 def call_deepseek(messages: list[dict[str, str]]) -> str:
@@ -61,9 +69,53 @@ def call_deepseek(messages: list[dict[str, str]]) -> str:
     return content
 
 
+def _parse_conversation_id(body: dict) -> int | None:
+    raw = body.get("conversation_id")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _title_from_message(text: str) -> str:
+    line = text.replace("\n", " ").strip()
+    return (line[:30] + "…") if len(line) > 30 else line or "新对话"
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+@app.route("/api/conversations", methods=["GET"])
+def api_list_conversations():
+    return jsonify({"conversations": list_conversations()})
+
+
+@app.route("/api/conversations", methods=["POST"])
+def api_create_conversation():
+    conversation_id = create_conversation()
+    ensure_system_message(conversation_id, SYSTEM_PROMPT)
+    conv = get_conversation(conversation_id)
+    return jsonify({"conversation": conv}), 201
+
+
+@app.route("/api/conversations/<int:conversation_id>", methods=["GET"])
+def api_get_conversation(conversation_id: int):
+    conv = get_conversation(conversation_id)
+    if not conv:
+        return jsonify({"error": "对话不存在"}), 404
+    messages = get_messages(conversation_id)
+    return jsonify({"conversation": conv, "messages": messages})
+
+
+@app.route("/api/conversations/<int:conversation_id>", methods=["DELETE"])
+def api_delete_conversation(conversation_id: int):
+    if not delete_conversation(conversation_id):
+        return jsonify({"error": "对话不存在"}), 404
+    return jsonify({"ok": True})
 
 
 @app.route("/api/chat", methods=["POST"])
@@ -73,11 +125,24 @@ def chat():
     if not user_message:
         return jsonify({"error": "消息不能为空"}), 400
 
-    messages = get_messages()
-    messages.append({"role": "user", "content": user_message})
+    conversation_id = _parse_conversation_id(body)
+    if conversation_id is None:
+        conversation_id = create_conversation()
+        ensure_system_message(conversation_id, SYSTEM_PROMPT)
+    elif not get_conversation(conversation_id):
+        return jsonify({"error": "对话不存在"}), 404
+
+    ensure_system_message(conversation_id, SYSTEM_PROMPT)
+    add_message(conversation_id, "user", user_message)
+
+    conv = get_conversation(conversation_id)
+    if conv and conv["title"] == "新对话":
+        update_title(conversation_id, _title_from_message(user_message))
+
+    api_messages = get_messages(conversation_id, include_system=True)
 
     try:
-        reply = call_deepseek(messages)
+        reply = call_deepseek(api_messages)
     except requests.HTTPError as exc:
         detail = ""
         try:
@@ -90,15 +155,9 @@ def chat():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 500
 
-    messages.append({"role": "assistant", "content": reply})
-    session.modified = True
-    return jsonify({"reply": reply})
-
-
-@app.route("/api/clear", methods=["POST"])
-def clear_chat():
-    session.pop("messages", None)
-    return jsonify({"ok": True})
+    add_message(conversation_id, "assistant", reply)
+    conv = get_conversation(conversation_id)
+    return jsonify({"reply": reply, "conversation_id": conversation_id, "conversation": conv})
 
 
 if __name__ == "__main__":
