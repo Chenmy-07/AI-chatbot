@@ -1,9 +1,11 @@
+import json
 import os
+from collections.abc import Generator
 from typing import Any
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 
 from database import (
     add_message,
@@ -34,25 +36,35 @@ SYSTEM_PROMPT = (
 init_db()
 
 
-def call_deepseek(messages: list[dict[str, str]]) -> str:
-    if not DEEPSEEK_API_KEY:
-        raise ValueError("未配置 DEEPSEEK_API_KEY，请在 .env 文件中设置")
+def _deepseek_headers() -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+        "Content-Type": "application/json",
+    }
 
-    payload: dict[str, Any] = {
+
+def _deepseek_payload(messages: list[dict[str, str]], *, stream: bool) -> dict[str, Any]:
+    return {
         "model": DEEPSEEK_MODEL,
         "messages": messages,
-        "stream": False,
+        "stream": stream,
         "temperature": 0.7,
         "max_tokens": 4096,
     }
 
+
+def _ensure_api_key() -> None:
+    if not DEEPSEEK_API_KEY:
+        raise ValueError("未配置 DEEPSEEK_API_KEY，请在 .env 文件中设置")
+
+
+def call_deepseek(messages: list[dict[str, str]]) -> str:
+    _ensure_api_key()
+
     response = requests.post(
         DEEPSEEK_API_URL,
-        headers={
-            "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
+        headers=_deepseek_headers(),
+        json=_deepseek_payload(messages, stream=False),
         timeout=120,
     )
     response.raise_for_status()
@@ -67,6 +79,40 @@ def call_deepseek(messages: list[dict[str, str]]) -> str:
     if not content:
         raise ValueError("API 未返回有效内容")
     return content
+
+
+def stream_deepseek(messages: list[dict[str, str]]) -> Generator[str, None, None]:
+    _ensure_api_key()
+
+    with requests.post(
+        DEEPSEEK_API_URL,
+        headers=_deepseek_headers(),
+        json=_deepseek_payload(messages, stream=True),
+        timeout=120,
+        stream=True,
+    ) as response:
+        response.raise_for_status()
+        for line in response.iter_lines(decode_unicode=True):
+            if not line or not line.startswith("data: "):
+                continue
+            payload = line[6:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            content = delta.get("content")
+            if content:
+                yield content
+
+
+def _sse_event(data: dict[str, Any]) -> str:
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 def _parse_conversation_id(body: dict) -> int | None:
@@ -118,19 +164,17 @@ def api_delete_conversation(conversation_id: int):
     return jsonify({"ok": True})
 
 
-@app.route("/api/chat", methods=["POST"])
-def chat():
-    body = request.get_json(silent=True) or {}
+def _prepare_chat(body: dict) -> tuple[int, list[dict[str, str]]] | tuple[dict, int]:
     user_message = (body.get("message") or "").strip()
     if not user_message:
-        return jsonify({"error": "消息不能为空"}), 400
+        return {"error": "消息不能为空"}, 400
 
     conversation_id = _parse_conversation_id(body)
     if conversation_id is None:
         conversation_id = create_conversation()
         ensure_system_message(conversation_id, SYSTEM_PROMPT)
     elif not get_conversation(conversation_id):
-        return jsonify({"error": "对话不存在"}), 404
+        return {"error": "对话不存在"}, 404
 
     ensure_system_message(conversation_id, SYSTEM_PROMPT)
     add_message(conversation_id, "user", user_message)
@@ -140,16 +184,35 @@ def chat():
         update_title(conversation_id, _title_from_message(user_message))
 
     api_messages = get_messages(conversation_id, include_system=True)
+    return conversation_id, api_messages
+
+
+def _api_error_message(exc: requests.HTTPError) -> str:
+    detail = ""
+    try:
+        detail = exc.response.json().get("error", {}).get("message", "")
+    except Exception:
+        detail = exc.response.text if exc.response else ""
+    return detail or f"API 请求失败: {exc}"
+
+
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    body = request.get_json(silent=True) or {}
+    prepared = _prepare_chat(body)
+    if isinstance(prepared[0], dict):
+        return jsonify(prepared[0]), prepared[1]
+
+    conversation_id, api_messages = prepared
+    use_stream = body.get("stream", True)
+
+    if use_stream:
+        return _chat_stream_response(conversation_id, api_messages)
 
     try:
         reply = call_deepseek(api_messages)
     except requests.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.response.json().get("error", {}).get("message", "")
-        except Exception:
-            detail = exc.response.text if exc.response else ""
-        return jsonify({"error": detail or f"API 请求失败: {exc}"}), 502
+        return jsonify({"error": _api_error_message(exc)}), 502
     except requests.RequestException as exc:
         return jsonify({"error": f"网络错误: {exc}"}), 502
     except ValueError as exc:
@@ -157,7 +220,53 @@ def chat():
 
     add_message(conversation_id, "assistant", reply)
     conv = get_conversation(conversation_id)
-    return jsonify({"reply": reply, "conversation_id": conversation_id, "conversation": conv})
+    return jsonify(
+        {"reply": reply, "conversation_id": conversation_id, "conversation": conv}
+    )
+
+
+def _chat_stream_response(
+    conversation_id: int, api_messages: list[dict[str, str]]
+) -> Response:
+    @stream_with_context
+    def generate():
+        parts: list[str] = []
+        try:
+            for piece in stream_deepseek(api_messages):
+                parts.append(piece)
+                yield _sse_event({"content": piece})
+
+            reply = "".join(parts).strip()
+            if not reply:
+                yield _sse_event({"error": "API 未返回有效内容"})
+                return
+
+            add_message(conversation_id, "assistant", reply)
+            conv = get_conversation(conversation_id)
+            yield _sse_event(
+                {
+                    "done": True,
+                    "reply": reply,
+                    "conversation_id": conversation_id,
+                    "conversation": conv,
+                }
+            )
+        except requests.HTTPError as exc:
+            yield _sse_event({"error": _api_error_message(exc)})
+        except requests.RequestException as exc:
+            yield _sse_event({"error": f"网络错误: {exc}"})
+        except ValueError as exc:
+            yield _sse_event({"error": str(exc)})
+
+    return Response(
+        generate(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@ const historyEmpty = document.getElementById("historyEmpty");
 const chatTitle = document.getElementById("chatTitle");
 const sidebar = document.getElementById("sidebar");
 const sidebarToggle = document.getElementById("sidebarToggle");
+const sidebarCloseBtn = document.getElementById("sidebarCloseBtn");
+const sidebarOverlay = document.getElementById("sidebarOverlay");
 
 const STORAGE_KEY = "currentConversationId";
 
@@ -37,7 +39,7 @@ function scrollToBottom() {
 
 function autoResizeTextarea() {
   userInput.style.height = "auto";
-  userInput.style.height = `${Math.min(userInput.scrollHeight, 160)}px`;
+  userInput.style.height = `${Math.min(userInput.scrollHeight, 200)}px`;
 }
 
 function escapeHtml(text) {
@@ -58,15 +60,40 @@ function formatTime(isoStr) {
   return d.toLocaleDateString("zh-CN", { month: "short", day: "numeric" });
 }
 
+function openSidebar() {
+  sidebar.classList.add("open");
+  if (sidebarOverlay) {
+    sidebarOverlay.classList.add("visible");
+    sidebarOverlay.setAttribute("aria-hidden", "false");
+  }
+}
+
+function closeSidebar() {
+  sidebar.classList.remove("open");
+  if (sidebarOverlay) {
+    sidebarOverlay.classList.remove("visible");
+    sidebarOverlay.setAttribute("aria-hidden", "true");
+  }
+}
+
+function clearChatEmpty() {
+  var empty = messagesEl.querySelector(".chat-empty");
+  if (empty) empty.remove();
+}
+
 function showWelcome() {
-  messagesEl.innerHTML = `
-    <div class="message assistant welcome">
-      <div class="avatar">AI</div>
-      <div class="bubble">
-        <p>你好！我是你的 AI 助手，有什么可以帮你的吗？</p>
-      </div>
-    </div>
-  `;
+  messagesEl.innerHTML = "";
+  var wrap = document.createElement("div");
+  wrap.className = "chat-empty";
+  var heading = document.createElement("h2");
+  heading.textContent = "今天有什么可以帮你的？";
+  wrap.appendChild(heading);
+  messagesEl.appendChild(wrap);
+}
+
+function updateSendButton() {
+  var hasText = userInput.value.trim().length > 0;
+  sendBtn.disabled = isLoading || !hasText;
 }
 
 function renderMessages(messages) {
@@ -82,6 +109,7 @@ function renderMessages(messages) {
 }
 
 function appendMessage(role, content, options) {
+  clearChatEmpty();
   options = options || {};
   var isError = Boolean(options.isError);
   var skipScroll = Boolean(options.skipScroll);
@@ -116,6 +144,51 @@ function appendMessage(role, content, options) {
   return row;
 }
 
+/**
+ * 创建流式输出的 AI 气泡（初始为空，通过 setText 逐字更新）
+ * @returns {{ row: HTMLElement, paragraph: HTMLElement, setText: function(string): void, finish: function(): void }}
+ */
+function createStreamingBubble() {
+  clearChatEmpty();
+  hideTyping();
+
+  var row = document.createElement("div");
+  row.className = "message assistant streaming";
+
+  var avatar = document.createElement("div");
+  avatar.className = "avatar";
+  avatar.textContent = "AI";
+
+  var bubble = document.createElement("div");
+  bubble.className = "bubble";
+
+  var paragraph = document.createElement("p");
+  paragraph.textContent = "";
+  bubble.appendChild(paragraph);
+
+  row.appendChild(avatar);
+  row.appendChild(bubble);
+  messagesEl.appendChild(row);
+
+  requestAnimationFrame(scrollToBottom);
+
+  function setText(text) {
+    paragraph.textContent = text == null ? "" : String(text);
+    requestAnimationFrame(scrollToBottom);
+  }
+
+  function finish() {
+    row.classList.remove("streaming");
+  }
+
+  return {
+    row: row,
+    paragraph: paragraph,
+    setText: setText,
+    finish: finish,
+  };
+}
+
 function showTyping() {
   const row = document.createElement("div");
   row.className = "message assistant typing";
@@ -136,14 +209,14 @@ function hideTyping() {
 
 function setLoading(loading) {
   isLoading = loading;
-  sendBtn.disabled = loading;
   userInput.disabled = loading;
   newChatBtn.disabled = loading;
   deleteChatBtn.disabled = loading || !currentConversationId;
+  updateSendButton();
 }
 
 function updateTitle(title) {
-  chatTitle.textContent = title || "AI 聊天助手";
+  chatTitle.textContent = title || "新对话";
 }
 
 function renderHistoryList() {
@@ -203,7 +276,7 @@ async function switchConversation(id) {
   updateTitle(data.conversation.title);
   renderMessages(data.messages);
   await fetchConversations();
-  sidebar.classList.remove("open");
+  closeSidebar();
 }
 
 async function startNewChat() {
@@ -215,7 +288,7 @@ async function startNewChat() {
   showWelcome();
   await fetchConversations();
   userInput.focus();
-  sidebar.classList.remove("open");
+  closeSidebar();
 }
 
 async function initApp() {
@@ -241,41 +314,150 @@ async function initApp() {
   await startNewChat();
 }
 
+function applyConversationMeta(data) {
+  if (data.conversation_id != null) {
+    currentConversationId = data.conversation_id;
+    setStoredConversationId(currentConversationId);
+  }
+  if (data.conversation && data.conversation.title) {
+    updateTitle(data.conversation.title);
+  }
+}
+
+function parseSseBuffer(buffer, onEvent) {
+  var lines = buffer.split("\n");
+  var remaining = lines.pop() || "";
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (line.indexOf("data: ") !== 0) continue;
+    try {
+      onEvent(JSON.parse(line.slice(6)));
+    } catch (err) {
+      /* 忽略无法解析的行 */
+    }
+  }
+  return remaining;
+}
+
 async function sendMessage(text) {
   setLoading(true);
   showTyping();
 
+  var streamBubble = null;
+  var fullText = "";
+  var gotStreamError = false;
+  var streamCompleted = false;
+  var reader = null;
+
   try {
-    const res = await fetch("/api/chat", {
+    var res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         message: text,
         conversation_id: currentConversationId,
+        stream: true,
       }),
     });
-    const data = await res.json();
-    hideTyping();
+
+    var contentType = res.headers.get("content-type") || "";
 
     if (!res.ok) {
-      appendMessage("assistant", data.error || "请求失败，请稍后重试。", { isError: true });
+      hideTyping();
+      var errBody = {};
+      try {
+        errBody = await res.json();
+      } catch (parseErr) {
+        /* ignore */
+      }
+      appendMessage("assistant", errBody.error || "请求失败，请稍后重试。", { isError: true });
       return;
     }
 
-    if (data.conversation_id && data.conversation_id !== currentConversationId) {
-      currentConversationId = data.conversation_id;
-      setStoredConversationId(currentConversationId);
-    }
-    if (data.conversation?.title) {
-      updateTitle(data.conversation.title);
+    // 非流式响应时回退为一次性 JSON
+    if (!contentType.includes("text/event-stream") || !res.body) {
+      hideTyping();
+      var jsonData = await res.json();
+      applyConversationMeta(jsonData);
+      if (jsonData.reply) {
+        appendMessage("assistant", jsonData.reply);
+      }
+      fetchConversations().catch(function () {});
+      return;
     }
 
-    appendMessage("assistant", data.reply);
-    await fetchConversations();
-  } catch {
+    reader = res.body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = "";
+
+    function handlePayload(payload) {
+      if (payload.error) {
+        gotStreamError = true;
+        hideTyping();
+        if (streamBubble) {
+          streamBubble.row.remove();
+          streamBubble = null;
+        }
+        appendMessage("assistant", payload.error, { isError: true });
+        return;
+      }
+      if (payload.content) {
+        if (!streamBubble) {
+          streamBubble = createStreamingBubble();
+        }
+        fullText += payload.content;
+        streamBubble.setText(fullText);
+      }
+      if (payload.done) {
+        streamCompleted = true;
+        hideTyping();
+        if (streamBubble) {
+          if (payload.reply) {
+            streamBubble.setText(payload.reply);
+          }
+          streamBubble.finish();
+          streamBubble = null;
+        } else if (payload.reply) {
+          appendMessage("assistant", payload.reply);
+        }
+        applyConversationMeta(payload);
+      }
+    }
+
+    while (!gotStreamError && !streamCompleted) {
+      var readResult = await reader.read();
+      if (readResult.done) {
+        buffer += decoder.decode();
+        parseSseBuffer(buffer + "\n", handlePayload);
+        break;
+      }
+      buffer += decoder.decode(readResult.value, { stream: true });
+      buffer = parseSseBuffer(buffer, handlePayload);
+    }
+
+    if (!gotStreamError) {
+      hideTyping();
+      if (streamBubble) {
+        streamBubble.finish();
+      }
+      fetchConversations().catch(function () {});
+    }
+  } catch (err) {
     hideTyping();
-    appendMessage("assistant", "网络异常，请检查连接后重试。", { isError: true });
+    if (streamBubble) {
+      streamBubble.row.remove();
+    }
+    if (!gotStreamError) {
+      appendMessage("assistant", "网络异常，请检查连接后重试。", { isError: true });
+    }
   } finally {
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch (cancelErr) {
+        /* ignore */
+      }
+    }
     setLoading(false);
   }
 }
@@ -298,7 +480,10 @@ userInput.addEventListener("keydown", (e) => {
   }
 });
 
-userInput.addEventListener("input", autoResizeTextarea);
+userInput.addEventListener("input", function () {
+  autoResizeTextarea();
+  updateSendButton();
+});
 
 newChatBtn.addEventListener("click", startNewChat);
 
@@ -326,10 +511,15 @@ deleteChatBtn.addEventListener("click", async () => {
   }
 });
 
-sidebarToggle.addEventListener("click", () => {
-  sidebar.classList.toggle("open");
-});
+sidebarToggle.addEventListener("click", openSidebar);
+if (sidebarCloseBtn) {
+  sidebarCloseBtn.addEventListener("click", closeSidebar);
+}
+if (sidebarOverlay) {
+  sidebarOverlay.addEventListener("click", closeSidebar);
+}
 
 initApp();
 autoResizeTextarea();
+updateSendButton();
 
